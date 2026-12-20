@@ -76,9 +76,23 @@ The repository now includes a Windows CI workflow in `.github/workflows/windows-
 
 ### Benchmark results
 
-- `user/benchmark.exe` measures user-mode scan performance and dedupe throughput.
-- `user/driver_benchmark.cpp` is available for driver-level performance validation.
-- Add measured memory savings, scan latency, and driver integration metrics here after running the benchmark harness.
+Measured 2026-12-20 on Linux x86_64 (g++, CMake Release build) with the
+user-mode benchmark harness (`dedupe_benchmark`, synthetic workload):
+
+```text
+Total pages modeled: 272
+Pages scanned: 240
+Unique pages: 69
+Duplicate pages: 171
+Estimated RAM saved: 684 KB
+Copy-on-write events: 0
+Simulated savings: 62.8676%
+```
+
+These are simulated savings on synthetic duplicate-heavy data, not measured
+real-world RAM savings. Driver-level benchmark results
+(`user/driver_benchmark.cpp`) still require a Windows host with the driver
+installed and are not included yet.
 
 ### Demo
 
@@ -87,14 +101,13 @@ The repository now includes a Windows CI workflow in `.github/workflows/windows-
 
 ## Notes and known limitations
 
-This repo starts with a safe, portable prototype. The next step is to extend the kernel driver skeleton into a real Windows WDK driver and add a user-mode controller/executable for process opt-in.
+This is a prototype for design review and integration testing, not a production release. This section is the canonical list of known limitations; `driver/README.md` and `docs/cow_interception.md` link here instead of repeating it.
 
 Known limitations:
 
 - Copy-on-write interception registration is currently stubbed and treated as active; the driver does not yet handle real kernel page-fault write faults.
 - Shared page promotion and COW-protected PFN tracking are present, but actual COW write handling is not implemented.
-- The current prototype is suitable for design review and integration testing, but the kernel driver is not yet ready for production release.
-- This repository is published as a prototype; the implementation scope is complete for the current design milestone.
+- The implementation scope is complete for the current design milestone; the kernel driver is not yet ready for production release.
 
 ## Future work
 

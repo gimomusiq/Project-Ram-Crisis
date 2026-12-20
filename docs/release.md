@@ -46,3 +46,23 @@ Future driver packaging should include:
 - The user prototype is intended for validation and should be distributed as a portable ZIP bundle.
 - The kernel driver requires signed binaries on modern Windows, so the distribution process should account for signing and driver installation policy.
 - Include clear release notes describing the prototype status, known limitations, and safety considerations.
+
+## Measured benchmark (user prototype)
+
+Measured 2026-12-20 on Linux x86_64 (g++, CMake Release build) with the
+user-mode benchmark harness (`dedupe_benchmark`, synthetic workload):
+
+```text
+Total pages modeled: 272
+Pages scanned: 240
+Unique pages: 69
+Duplicate pages: 171
+Estimated RAM saved: 684 KB
+Copy-on-write events: 0
+Simulated savings: 62.8676%
+```
+
+These are simulated savings on synthetic duplicate-heavy data, not measured
+real-world RAM savings. Driver-level benchmark results
+(`user/driver_benchmark.cpp`) still require a Windows host with the driver
+installed and are not included yet.
