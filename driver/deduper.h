@@ -39,6 +39,7 @@ struct CowProtectedPage {
 struct CowPrivatePage {
     PFN_NUMBER PageFrameNumber;
     PVOID PrivatePageAddress;
+    PMDL Mdl;
 };
 
 struct PageEntry {

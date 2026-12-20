@@ -7,6 +7,9 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 add_executable(dedupe_simulator dedupe_simulator.cpp dedupe_engine.cpp ml_predictor.cpp scan_scheduler.cpp)
 add_executable(dedupe_engine_tests test_engine.cpp dedupe_engine.cpp)
+add_executable(dedupe_cow_tests test_cow_core.cpp)
+find_package(Threads REQUIRED)
+target_link_libraries(dedupe_cow_tests PRIVATE Threads::Threads)
 add_executable(dedupe_benchmark benchmark.cpp dedupe_engine.cpp)
 # Controller and driver harnesses talk to the Windows driver via Win32 APIs.
 if (WIN32)
@@ -21,7 +24,7 @@ else()
     set(DEDUPE_WARNING_OPTIONS -Wall -Wextra -Wpedantic -Werror)
 endif()
 
-foreach(target dedupe_simulator dedupe_engine_tests dedupe_benchmark)
+foreach(target dedupe_simulator dedupe_engine_tests dedupe_cow_tests dedupe_benchmark)
     target_compile_options(${target} PRIVATE ${DEDUPE_WARNING_OPTIONS})
 endforeach()
 

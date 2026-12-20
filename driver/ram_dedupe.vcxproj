@@ -66,6 +66,7 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="deduper.h" />
+    <ClInclude Include="..\shared\cow_core.h" />
   </ItemGroup>
   <ItemGroup>
     <None Include="README.md" />

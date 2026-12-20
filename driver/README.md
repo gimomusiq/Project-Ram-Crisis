@@ -24,7 +24,7 @@ The eventual driver should:
 - The driver enforces runtime opt-in policy to reject system-critical image names and protected OS processes.
 - The driver includes a shared-page group manager, a COW protected page registry, and a callback skeleton that prepares private COW copy allocations for write faults on protected pages.
 - A debug IOCTL exposes direct invocation of the COW callback for integration validation without requiring actual kernel fault interception.
-- COW callback registration is stubbed (reported as active); actual page-fault handling and page table remap remain future work — see the canonical limitation list in the root `README.md` and the design in `docs/cow_interception.md`.
+- COW handling logic is implemented via `shared/cow_core.h` and wired into `CowFaultCallback()`, but fault interception is not registered (reported inactive); real page-fault delivery and page table remap remain future work — see the canonical limitation list in the root `README.md` and the design in `docs/cow_interception.md`.
 - Next work: wire the shared-page COW registry into a kernel page-fault callback path so shared pages can be made truly copy-on-write.
 - This folder now includes a WDK project scaffold at `driver/ram_dedupe.vcxproj`, a minimal install manifest in `driver/ram_dedupe.inf`, and installation/packaging scripts.
 
