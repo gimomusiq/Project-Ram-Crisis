@@ -11,7 +11,7 @@ This document describes the planned kernel-mode page-fault interception path for
 
 ## Current implementation status
 
-Shared page groups, the COW-protected page registry, and health diagnostics (shared group / COW-protected counts) are implemented in `driver/deduper.cpp`. The interception path itself is still a stub; details under "Current status" below, and the canonical limitation list is in the root `README.md`.
+Shared page groups, the COW-protected page registry, and health diagnostics (shared group / COW-protected counts) are implemented in `driver/deduper.cpp`. Since 2026-12-20 the COW decision logic itself is also implemented and unit-tested: `shared/cow_core.h` is a platform-independent state machine (Private / SharedProtected / CopyPending / Copying / DemotedPrivate) shared by the driver and the user-mode tests (`user/test_cow_core.cpp`, 12 tests). What does **not** exist yet is fault *interception* — a mechanism that delivers real page faults to `CowFaultCallback()`. Details under "Current status" below; canonical limitation list is in the root `README.md`.
 
 ## Required kernel hooks
 
@@ -40,10 +40,62 @@ The next implementation step is to register a kernel memory manager callback tha
 
 ## Current status
 
-- The driver includes a shared-page registry and COW-protected PFN tracking in `driver/deduper.cpp`.
-- `InitializeCowInterception()` sets up the interception stub, while `RegisterCowFaultCallback()` and `UnregisterCowFaultCallback()` currently manage a stubbed callback registration marker.
-- `CowFaultCallback()` is still a design stub; the next development step is binding it to an actual page-fault interception mechanism in the target Windows WDK environment.
-- The driver now reports `CowInterceptionActive` as true for the stubbed registration path, while full fault handling remains future work.
+- The COW core (`shared/cow_core.h`, added 2026-12-20) implements the full
+  transition logic with no STL/allocation/OS headers, so the identical code
+  compiles in kernel and user mode: promote-to-shared, write-fault
+  begin/mark-copying/complete/abort, recursion guard (re-entrant fault on a
+  page whose copy is in flight is rejected deterministically), group
+  refcount decrement at copy completion, last-owner writable promotion,
+  opt-out release, and drain leaving zero protected pages. It has no
+  internal lock; callers serialize (driver: `gDedupeMutex`; user mode:
+  `std::mutex`). Covered by 12 unit tests in `user/test_cow_core.cpp`
+  (demotion, refcount, last-owner promotion, recursion, abort, drain,
+  opt-out, double fault, unknown/private/read faults, 3-owner sequential
+  faults, capacity limits, concurrent faults under an external lock).
+- `CowFaultCallback()` in `driver/deduper.cpp` drives that core: it
+  resolves the faulting PFN, begins the fault, prepares a private copy
+  (`AllocatePrivateCopyForCowFault()`, MDL-backed, tracked in
+  `CowPrivateTable`, freed on drain/shutdown) outside the lock, then
+  completes or aborts, demotes the shared group, and unprotects a sole
+  remaining owner. `MarkPageShared`/`UnmarkPageShared`/`DrainDedupeState`
+  keep the core, registry, and group tables in sync.
+- Fault *delivery* is still missing, deliberately not faked:
+  `RegisterCowFaultCallback()` registers nothing and
+  `CowInterceptionActive` in health diagnostics now honestly reports
+  `false` (it previously reported `true` for a stub). Faults currently
+  reach `CowFaultCallback()` only via the
+  `IOCTL_RAM_DEDUPE_INVOKE_COW_FAULT` test path. Remapping the faulting
+  process PTE to the prepared private copy is part of the interception
+  route below, since without a real fault hook there is no faulting PTE
+  context to rewrite.
+- Known driver-side limitation: `MarkPageShared` promotes only the
+  representative PFN of a duplicate set, and owner identity in the core
+  is the PFN itself (the driver does not track which process owns a
+  promoted page), so per-process opt-out cleanup in the core is exercised
+  by the user-mode tests but not yet by the driver.
+- The driver cannot be compiled on the Linux development machine (no
+  WDK); the new driver code was syntax-checked against a mock `ntddk.h`
+  and needs a real WDK build + test-signed VM validation.
+
+## Interception route: design decision still open
+
+Windows documents no general page-fault callback for arbitrary user
+pages, so delivering real write faults to `CowFaultCallback()` requires
+choosing one of:
+
+1. **Undocumented memory-manager internals** — hook/patch MM fault
+   handling. Most direct, but fragile across Windows versions and in
+   PatchGuard territory; high BSOD/security-review risk.
+2. **Hypervisor / EPT** — run under a type-1/2 hypervisor and trap
+   writes via EPT permissions. Clean fault semantics, but a completely
+   different deployment model and a large amount of new code.
+3. **Documented APIs only** — pivot away from true page sharing toward
+   memory compression, working-set trimming, or section-based sharing.
+   Supported and shippable, but no longer transparent cross-process
+   page deduplication.
+
+Until this decision is made, the COW core + callback are a tested
+prototype of the handling logic, not a working interception path.
 
 ## Verification strategy
 
@@ -63,17 +115,16 @@ The next implementation step is to register a kernel memory manager callback tha
 This design should be validated in a test-signed Windows WDK environment.
 The actual callback registration API depends on the target Windows version and WDK support.
 
-## Implementation plan (next phase, not yet implemented)
+## Implementation plan (remaining)
 
-1. Confirm the interception mechanism available on the target Windows
-   version/WDK (there is no general documented page-fault callback for
-   arbitrary user pages; this likely needs a hypervisor-level or
-   memory-manager-internal approach, so validate feasibility first).
-2. In `CowFaultCallback()`: look up the faulting PFN in the COW registry,
-   allocate a private page, copy contents, remap the faulting PTE writable,
-   decrement the shared group refcount, demote single-owner groups.
-3. Guard recursion with a per-thread reentrancy flag; on allocation failure,
-   forward the fault unchanged.
-4. Add regression tests: write-after-merge isolation, refcount correctness
-   under concurrent faults, opt-out cleanup, low-memory failure path.
-5. Validate only in a test-signed VM; never on a production host.
+1. Decide the interception route above (undocumented MM internals vs
+   hypervisor/EPT vs documented APIs); validate feasibility on the
+   target Windows version/WDK before writing hook code.
+2. Bind the chosen mechanism to `CowFaultCallback()`, including PTE
+   remap to the prepared private copy and TLB shootdown; only then set
+   `gCowInterceptionActive = TRUE` in `RegisterCowFaultCallback()`.
+3. Track per-process page ownership in the driver so opt-out releases
+   that process's pages through the core (`ReleaseOwner`).
+4. Regression-test in a test-signed VM: write-after-merge isolation,
+   refcount correctness under concurrent faults, opt-out cleanup,
+   low-memory failure path. Never on a production host.

@@ -1,4 +1,12 @@
 #include "deduper.h"
+#include "../shared/cow_core.h"
+
+// COW state machine shared with the user-mode tests (shared/cow_core.h).
+// All access is serialized by gDedupeMutex, per the core's contract.
+// Capacity is fixed (no kernel allocation in the core); if it fills,
+// Promote() returns CapacityExceeded and the legacy generic tables keep
+// tracking the page, with CowFaultCallback() using its fallback path.
+static ram_dedupe::cow::CowCore<64, 64> gCowCore;
 
 static const UNICODE_STRING DeviceName = RTL_CONSTANT_STRING(L"\\Device\\RamDedupe");
 static const UNICODE_STRING SymbolicLinkName = RTL_CONSTANT_STRING(L"\\DosDevices\\RamDedupe");
@@ -231,13 +239,7 @@ VOID ShutdownDedupeDriver() {
         RtlDeleteElementGenericTable(&gDedupeContext.CowProtectedTable, element);
     }
 
-    while (RtlNumberGenericTableElements(&gDedupeContext.CowPrivateTable) > 0) {
-        PVOID element = RtlEnumerateGenericTableWithoutSplaying(&gDedupeContext.CowPrivateTable, TRUE);
-        if (element == nullptr) {
-            break;
-        }
-        RtlDeleteElementGenericTable(&gDedupeContext.CowPrivateTable, element);
-    }
+    FreeAllCowPrivateCopies();
 
     DbgPrint("[ram_dedupe] ShutdownDedupeDriver completed\n");
 }
@@ -515,50 +517,56 @@ static NTSTATUS AllocatePrivateCopyForCowFault(PVOID FaultingAddress, PFN_NUMBER
 static NTSTATUS RegisterCowFaultCallback();
 static VOID UnregisterCowFaultCallback();
 static NTSTATUS CowFaultCallback(PVOID FaultingAddress, BOOLEAN WriteAccess);
+static VOID FreeAllCowPrivateCopies();
+static ram_dedupe::cow::GroupKey ToCowGroupKey(PageSignature Signature);
+
+static ram_dedupe::cow::GroupKey ToCowGroupKey(PageSignature Signature) {
+    ram_dedupe::cow::GroupKey key;
+    key.hash = Signature.Hash;
+    key.fingerprint = Signature.Fingerprint;
+    return key;
+}
 
 static NTSTATUS InitializeCowInterception() {
-    DbgPrint("[ram_dedupe] Initializing COW interception stub\n");
-    NTSTATUS status = RegisterCowFaultCallback();
-    if (!NT_SUCCESS(status)) {
-        DbgPrint("[ram_dedupe] Failed to register COW fault callback: 0x%08X\n", status);
-        return status;
-    }
-
-    if (gCowFaultCallbackRegistered) {
-        gCowInterceptionActive = TRUE;
-        DbgPrint("[ram_dedupe] COW callback stub registered; interception is reported active while actual fault handling remains future work\n");
-    } else {
-        gCowInterceptionActive = FALSE;
-        DbgPrint("[ram_dedupe] COW interception NOT registered; running with shared-page diagnostics only\n");
-    }
-
-    return STATUS_SUCCESS;
+    // The COW state machine (shared/cow_core.h) is real and unit-tested in
+    // user mode, and CowFaultCallback() below drives it. What does NOT
+    // exist yet is a mechanism that delivers actual page faults to that
+    // callback: Windows documents no general page-fault callback for
+    // arbitrary user pages. Until an interception route is chosen
+    // (undocumented memory-manager internals vs hypervisor/EPT vs
+    // documented APIs - see docs/cow_interception.md), faults only reach
+    // CowFaultCallback() via the IOCTL_RAM_DEDUPE_INVOKE_COW_FAULT test
+    // path, and gCowInterceptionActive honestly stays FALSE.
+    ExAcquireFastMutex(&gDedupeMutex);
+    gCowCore.Reset();
+    ExReleaseFastMutex(&gDedupeMutex);
+    DbgPrint("[ram_dedupe] COW core ready; fault interception NOT registered "
+             "(no documented Windows callback), diagnostics/test IOCTL only\n");
+    return RegisterCowFaultCallback();
 }
 
 static VOID ShutdownCowInterception() {
-    if (gCowFaultCallbackRegistered) {
-        DbgPrint("[ram_dedupe] Shutting down COW interception stub\n");
-        UnregisterCowFaultCallback();
-    }
-
+    UnregisterCowFaultCallback();
+    ExAcquireFastMutex(&gDedupeMutex);
+    gCowCore.Drain();
+    ExReleaseFastMutex(&gDedupeMutex);
     gCowInterceptionActive = FALSE;
 }
 
 static NTSTATUS RegisterCowFaultCallback() {
-    DbgPrint("[ram_dedupe] Registering COW fault callback stub\n");
-    gCowFaultCallbackHandle = reinterpret_cast<PVOID>(1); // stub handle marker
-    gCowFaultCallbackRegistered = TRUE;
-    // NOTE: This is a stubbed registration path. Actual kernel page-fault interception
-    // behavior is still future work, but the driver reports COW interception as active
-    // for the purpose of health diagnostics and framework flow.
+    // Deliberately no fake registration: there is currently no supported
+    // way to register for write faults on arbitrary user pages, so we do
+    // not pretend otherwise. When an interception route is implemented,
+    // registration goes here and only then may gCowInterceptionActive be
+    // set to TRUE.
+    gCowFaultCallbackHandle = nullptr;
+    gCowFaultCallbackRegistered = FALSE;
+    gCowInterceptionActive = FALSE;
     return STATUS_SUCCESS;
 }
 
 static VOID UnregisterCowFaultCallback() {
-    DbgPrint("[ram_dedupe] Unregistering COW fault callback stub\n");
-    if (gCowFaultCallbackHandle != nullptr) {
-        gCowFaultCallbackHandle = nullptr;
-    }
+    gCowFaultCallbackHandle = nullptr;
     gCowFaultCallbackRegistered = FALSE;
     gCowInterceptionActive = FALSE;
 }
@@ -572,6 +580,8 @@ static BOOLEAN IsCowProtectedPfn(PFN_NUMBER PageFrameNumber) {
 }
 
 static NTSTATUS CowFaultCallback(PVOID FaultingAddress, BOOLEAN WriteAccess) {
+    using namespace ram_dedupe::cow;
+
     if (FaultingAddress == nullptr) {
         return STATUS_INVALID_PARAMETER;
     }
@@ -589,26 +599,229 @@ static NTSTATUS CowFaultCallback(PVOID FaultingAddress, BOOLEAN WriteAccess) {
              pageFrameNumber,
              WriteAccess ? 1 : 0);
 
-    if (!IsCowProtectedPfn(pageFrameNumber)) {
-        DbgPrint("[ram_dedupe] Faulting page is not tracked in the COW registry\n");
-        return STATUS_NOT_SUPPORTED;
-    }
+    // Drive the shared COW state machine. The core is only touched under
+    // gDedupeMutex; the private-copy allocation happens outside the lock
+    // while the page sits in CopyPending/Copying, which makes re-entrant
+    // faults on the same page fail deterministically (RecursionRejected).
+    ExAcquireFastMutex(&gDedupeMutex);
+    FaultOutcome begin = gCowCore.BeginWriteFaultByPage(
+        static_cast<UInt64>(pageFrameNumber), WriteAccess != FALSE);
+    ExReleaseFastMutex(&gDedupeMutex);
 
-    if (!WriteAccess) {
+    switch (begin.result) {
+    case CowResult::ReadFaultIgnored:
         DbgPrint("[ram_dedupe] Read fault on COW-protected page, no handling required\n");
         return STATUS_NOT_SUPPORTED;
+    case CowResult::RecursionRejected:
+        DbgPrint("[ram_dedupe] Re-entrant COW fault on PFN=0x%I64x rejected; copy already in flight\n",
+                 pageFrameNumber);
+        return STATUS_DEVICE_BUSY;
+    case CowResult::AlreadyDemoted:
+        // Double fault after a completed copy: idempotent no-op.
+        return STATUS_SUCCESS;
+    case CowResult::NotShared:
+        return STATUS_NOT_SUPPORTED;
+    case CowResult::NotFound:
+        break; // fall through to the legacy-registry check below
+    case CowResult::Ok:
+        break;
+    default:
+        return STATUS_UNSUCCESSFUL;
+    }
+
+    if (begin.result == CowResult::NotFound) {
+        // Page is not in the COW core. It may still be in the legacy
+        // COW-protected registry if the core hit its fixed capacity at
+        // promote time; handle that with the pre-core path so behavior
+        // does not regress. Truly unknown pages are not ours to handle.
+        if (!IsCowProtectedPfn(pageFrameNumber)) {
+            DbgPrint("[ram_dedupe] Faulting page is not tracked in the COW registry\n");
+            return STATUS_NOT_SUPPORTED;
+        }
+        if (!WriteAccess) {
+            return STATUS_NOT_SUPPORTED;
+        }
+        NTSTATUS legacyStatus = AllocatePrivateCopyForCowFault(FaultingAddress, pageFrameNumber);
+        if (!NT_SUCCESS(legacyStatus)) {
+            return legacyStatus;
+        }
+        UnregisterCowProtectedPage(pageFrameNumber);
+        DbgPrint("[ram_dedupe] COW-protected PFN=0x%I64x demoted via legacy path (core capacity)\n",
+                 pageFrameNumber);
+        return STATUS_SUCCESS;
     }
 
     DbgPrint("[ram_dedupe] Write fault on COW-protected page detected; preparing private COW copy\n");
+    ExAcquireFastMutex(&gDedupeMutex);
+    gCowCore.MarkCopying(static_cast<UInt64>(pageFrameNumber));
+    ExReleaseFastMutex(&gDedupeMutex);
+
     NTSTATUS status = AllocatePrivateCopyForCowFault(FaultingAddress, pageFrameNumber);
     if (!NT_SUCCESS(status)) {
-        DbgPrint("[ram_dedupe] Failed to allocate private COW copy for PFN=0x%I64x: 0x%08X\n", pageFrameNumber, status);
+        DbgPrint("[ram_dedupe] Failed to allocate private COW copy for PFN=0x%I64x: 0x%08X\n",
+                 pageFrameNumber, status);
+        ExAcquireFastMutex(&gDedupeMutex);
+        gCowCore.AbortWriteFault(static_cast<UInt64>(pageFrameNumber));
+        ExReleaseFastMutex(&gDedupeMutex);
         return status;
     }
 
+    // NOTE: remapping the faulting process PTE to the private copy is
+    // part of the (not yet chosen) interception route; without a real
+    // fault hook there is no faulting PTE context to rewrite here. The
+    // prepared copy is tracked in CowPrivateTable, and group/registry
+    // state below is updated exactly as a real handler would.
+    ExAcquireFastMutex(&gDedupeMutex);
+    FaultOutcome done = gCowCore.CompleteWriteFault(static_cast<UInt64>(pageFrameNumber));
+    ExReleaseFastMutex(&gDedupeMutex);
+
+    PageSignature signature;
+    signature.Hash = done.groupKey.hash;
+    signature.Fingerprint = done.groupKey.fingerprint;
+    DemoteSharedPageGroup(pageFrameNumber, signature);
     UnregisterCowProtectedPage(pageFrameNumber);
-    DbgPrint("[ram_dedupe] COW-protected PFN=0x%I64x demoted and private copy prepared\n", pageFrameNumber);
+
+    if (done.lastOwnerPromoted) {
+        // Sole remaining owner no longer needs COW protection.
+        PFN_NUMBER promotedPfn = static_cast<PFN_NUMBER>(done.promotedPageId);
+        DemoteSharedPageGroup(promotedPfn, signature);
+        UnregisterCowProtectedPage(promotedPfn);
+        ExAcquireFastMutex(&gDedupeMutex);
+        gCowCore.ReleasePage(done.promotedPageId);
+        ExReleaseFastMutex(&gDedupeMutex);
+        DbgPrint("[ram_dedupe] Last owner PFN=0x%I64x promoted to writable private\n",
+                 promotedPfn);
+    }
+
+    DbgPrint("[ram_dedupe] COW-protected PFN=0x%I64x demoted, private copy prepared, %u shared owners remain\n",
+             pageFrameNumber, done.remainingOwners);
     return STATUS_SUCCESS;
+}
+
+
+// --- Private COW copy preparation -------------------------------------
+// These were declared (and called) but never defined, so the driver
+// could not link. AllocatePrivateCopyForCowFault allocates one physical
+// page via MDL, copies the shared page contents into it, and tracks it
+// in CowPrivateTable keyed by the source PFN. Mapping that copy into a
+// faulting process (PTE rewrite) belongs to the future interception
+// route; see docs/cow_interception.md.
+static LONG CompareCowPrivatePages(PVOID First, PVOID Second) {
+    CowPrivatePage* left = static_cast<CowPrivatePage*>(First);
+    CowPrivatePage* right = static_cast<CowPrivatePage*>(Second);
+    if (left->PageFrameNumber < right->PageFrameNumber) {
+        return -1;
+    }
+    if (left->PageFrameNumber > right->PageFrameNumber) {
+        return 1;
+    }
+    return 0;
+}
+
+static PVOID AllocateCowPrivateTableEntry(POOL_TYPE PoolType, SIZE_T ByteSize) {
+    UNREFERENCED_PARAMETER(PoolType);
+    return ExAllocatePoolWithTag(NonPagedPoolNx, ByteSize, RAM_DEDUPE_POOL_TAG);
+}
+
+static VOID FreeCowPrivateTableEntry(PVOID Buffer) {
+    ExFreePoolWithTag(Buffer, RAM_DEDUPE_POOL_TAG);
+}
+
+static NTSTATUS AllocatePrivateCopyForCowFault(PVOID FaultingAddress, PFN_NUMBER PageFrameNumber) {
+    UNREFERENCED_PARAMETER(FaultingAddress);
+
+    ExAcquireFastMutex(&gDedupeMutex);
+    CowPrivatePage lookup{};
+    lookup.PageFrameNumber = PageFrameNumber;
+    CowPrivatePage* existing = static_cast<CowPrivatePage*>(
+        RtlLookupElementGenericTable(&gDedupeContext.CowPrivateTable, &lookup));
+    ExReleaseFastMutex(&gDedupeMutex);
+    if (existing != nullptr) {
+        return STATUS_SUCCESS; // copy already prepared (idempotent)
+    }
+
+    PHYSICAL_ADDRESS lowAddress;
+    lowAddress.QuadPart = 0;
+    PHYSICAL_ADDRESS highAddress;
+    highAddress.QuadPart = -1;
+    PHYSICAL_ADDRESS skipBytes;
+    skipBytes.QuadPart = 0;
+    PMDL mdl = MmAllocatePagesForMdlEx(lowAddress, highAddress, skipBytes,
+                                       PAGE_SIZE, MmCached,
+                                       MM_ALLOCATE_FULLY_REQUIRED);
+    if (mdl == nullptr) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    PVOID privateVa = MmMapLockedPagesSpecifyCache(mdl, KernelMode, MmCached,
+                                                   nullptr, FALSE,
+                                                   NormalPagePriority);
+    if (privateVa == nullptr) {
+        MmFreePagesFromMdl(mdl);
+        ExFreePool(mdl);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    PHYSICAL_ADDRESS sourcePhysical;
+    sourcePhysical.QuadPart = static_cast<LONGLONG>(PageFrameNumber) << PAGE_SHIFT;
+    PVOID sourceVa = MmMapIoSpace(sourcePhysical, PAGE_SIZE, MmNonCached);
+    if (sourceVa == nullptr) {
+        MmUnmapLockedPages(privateVa, mdl);
+        MmFreePagesFromMdl(mdl);
+        ExFreePool(mdl);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    RtlCopyMemory(privateVa, sourceVa, PAGE_SIZE);
+    MmUnmapIoSpace(sourceVa, PAGE_SIZE);
+
+    CowPrivatePage entry{};
+    entry.PageFrameNumber = PageFrameNumber;
+    entry.PrivatePageAddress = privateVa;
+    entry.Mdl = mdl;
+
+    ExAcquireFastMutex(&gDedupeMutex);
+    BOOLEAN newElement = FALSE;
+    CowPrivatePage* inserted = static_cast<CowPrivatePage*>(
+        RtlInsertElementGenericTable(&gDedupeContext.CowPrivateTable, &entry,
+                                     sizeof(entry), &newElement));
+    ExReleaseFastMutex(&gDedupeMutex);
+    if (inserted == nullptr) {
+        MmUnmapLockedPages(privateVa, mdl);
+        MmFreePagesFromMdl(mdl);
+        ExFreePool(mdl);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    if (!newElement) {
+        // Lost a race with a concurrent fault for the same PFN; keep the
+        // first copy and release ours.
+        MmUnmapLockedPages(privateVa, mdl);
+        MmFreePagesFromMdl(mdl);
+        ExFreePool(mdl);
+    }
+    return STATUS_SUCCESS;
+}
+
+static VOID FreeAllCowPrivateCopies() {
+    for (;;) {
+        ExAcquireFastMutex(&gDedupeMutex);
+        PVOID element = RtlEnumerateGenericTableWithoutSplaying(
+            &gDedupeContext.CowPrivateTable, TRUE);
+        if (element == nullptr) {
+            ExReleaseFastMutex(&gDedupeMutex);
+            break;
+        }
+        CowPrivatePage copy = *static_cast<CowPrivatePage*>(element);
+        RtlDeleteElementGenericTable(&gDedupeContext.CowPrivateTable, element);
+        ExReleaseFastMutex(&gDedupeMutex);
+
+        if (copy.PrivatePageAddress != nullptr && copy.Mdl != nullptr) {
+            MmUnmapLockedPages(copy.PrivatePageAddress, copy.Mdl);
+        }
+        if (copy.Mdl != nullptr) {
+            MmFreePagesFromMdl(copy.Mdl);
+            ExFreePool(copy.Mdl);
+        }
+    }
 }
 
 static NTSTATUS ScanOptedInProcesses() {
@@ -835,6 +1048,7 @@ static NTSTATUS PromoteSharedPageGroup(PFN_NUMBER PageFrameNumber, PageSignature
         }
     }
 
+    ExReleaseFastMutex(&gDedupeMutex);
     return STATUS_SUCCESS;
 }
 
@@ -845,6 +1059,7 @@ static NTSTATUS DemoteSharedPageGroup(PFN_NUMBER PageFrameNumber, PageSignature 
     ExAcquireFastMutex(&gDedupeMutex);
     SharedPageGroup* group = static_cast<SharedPageGroup*>(RtlLookupElementGenericTable(&gDedupeContext.SharedGroupTable, &lookup));
     if (group == nullptr) {
+        ExReleaseFastMutex(&gDedupeMutex);
         return STATUS_NOT_FOUND;
     }
 
@@ -893,6 +1108,17 @@ static NTSTATUS MarkPageShared(PFN_NUMBER PageFrameNumber, PageSignature Signatu
         return status;
     }
 
+    ExAcquireFastMutex(&gDedupeMutex);
+    ram_dedupe::cow::CowResult coreResult = gCowCore.Promote(
+        ToCowGroupKey(Signature),
+        static_cast<ram_dedupe::cow::UInt64>(PageFrameNumber),
+        static_cast<ram_dedupe::cow::UInt64>(PageFrameNumber));
+    ExReleaseFastMutex(&gDedupeMutex);
+    if (coreResult == ram_dedupe::cow::CowResult::CapacityExceeded) {
+        DbgPrint("[ram_dedupe] COW core at capacity; PFN=0x%I64x tracked in legacy registry only\n",
+                 PageFrameNumber);
+    }
+
     return STATUS_SUCCESS;
 }
 
@@ -911,6 +1137,10 @@ static NTSTATUS UnmarkPageShared(PFN_NUMBER PageFrameNumber, PageSignature Signa
     if (!NT_SUCCESS(status)) {
         return status;
     }
+
+    ExAcquireFastMutex(&gDedupeMutex);
+    gCowCore.ReleasePage(static_cast<ram_dedupe::cow::UInt64>(PageFrameNumber));
+    ExReleaseFastMutex(&gDedupeMutex);
 
     return STATUS_SUCCESS;
 }
@@ -1023,7 +1253,30 @@ static NTSTATUS DrainDedupeState() {
         RtlDeleteElementGenericTable(&gDedupeContext.PageTable, element);
     }
 
-    DbgPrint("[ram_dedupe] Dedupe page cache drained\n");
+    // Clear anything the page-table walk did not reach (e.g. protected
+    // pages whose entry was not flagged Shared), drain the COW core, and
+    // release prepared private copies: drain must leave zero COW state.
+    ExAcquireFastMutex(&gDedupeMutex);
+    ULONG protectedReleased = gCowCore.Drain();
+    while (RtlNumberGenericTableElements(&gDedupeContext.CowProtectedTable) > 0) {
+        PVOID element = RtlEnumerateGenericTableWithoutSplaying(&gDedupeContext.CowProtectedTable, TRUE);
+        if (element == nullptr) {
+            break;
+        }
+        RtlDeleteElementGenericTable(&gDedupeContext.CowProtectedTable, element);
+    }
+    while (RtlNumberGenericTableElements(&gDedupeContext.SharedGroupTable) > 0) {
+        PVOID element = RtlEnumerateGenericTableWithoutSplaying(&gDedupeContext.SharedGroupTable, TRUE);
+        if (element == nullptr) {
+            break;
+        }
+        RtlDeleteElementGenericTable(&gDedupeContext.SharedGroupTable, element);
+    }
+    ExReleaseFastMutex(&gDedupeMutex);
+    FreeAllCowPrivateCopies();
+
+    DbgPrint("[ram_dedupe] Dedupe page cache drained (%u COW-protected pages released)\n",
+             protectedReleased);
     return STATUS_SUCCESS;
 }
 

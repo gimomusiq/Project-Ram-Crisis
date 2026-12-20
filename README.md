@@ -105,8 +105,8 @@ This is a prototype for design review and integration testing, not a production 
 
 Known limitations:
 
-- Copy-on-write interception registration is currently stubbed and treated as active; the driver does not yet handle real kernel page-fault write faults.
-- Shared page promotion and COW-protected PFN tracking are present, but actual COW write handling is not implemented.
+- The COW handling logic is implemented and unit-tested (`shared/cow_core.h`, wired into `CowFaultCallback()`), but copy-on-write fault *interception* is not registered — health diagnostics report it inactive — so the driver does not yet receive real kernel page-fault write faults. Route decision: `docs/cow_interception.md`.
+- Shared page promotion, COW-protected PFN tracking, and COW write-fault handling logic (private copy preparation, group demotion, last-owner promotion) are present and unit-tested in user mode; the driver itself still needs a WDK build and test-signed VM validation.
 - The implementation scope is complete for the current design milestone; the kernel driver is not yet ready for production release.
 
 ## Future work

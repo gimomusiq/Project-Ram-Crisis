@@ -67,7 +67,7 @@
 
 ## Audit follow-up and progress milestones
 
-- [ ] Implement a basic COW write-fault handling prototype in `driver/deduper.cpp` to move beyond the stubbed callback path.
+- [ ] Implement a basic COW write-fault handling prototype in `driver/deduper.cpp` to move beyond the stubbed callback path. (2026-12-20: COW core state machine implemented in `shared/cow_core.h` with 12 passing user-mode tests and wired into `CowFaultCallback()` incl. private-copy preparation, recursion guard, last-owner promotion, drain cleanup; fake interception registration removed. Still open because real fault interception/PTE remap does not exist yet — route decision in `docs/cow_interception.md`, and the driver still needs a WDK build.)
 - [ ] Add benchmark results from `user/benchmark.exe` and `user/driver_benchmark.exe` to `README.md` and `docs/release.md`. (User-mode results added 2026-12-20 from a Linux Release build; driver benchmark still needs a Windows host.)
 - [ ] Capture a simple simulator/controller demo screenshot or short video for the repository README.
 - [ ] Commit progress in logical increments: COW work, benchmarks, docs updates, and demo artifacts.
@@ -75,8 +75,8 @@
 ## Future work
 
 - Implement kernel-mode copy-on-write interception and page-fault callback registration in the driver.
-- Add actual `CowFaultCallback()` behavior to safely copy shared pages on write and preserve dedupe correctness.
+- Add actual `CowFaultCallback()` behavior to safely copy shared pages on write and preserve dedupe correctness. (Callback logic done 2026-12-20 via `shared/cow_core.h`; PTE remap awaits the interception route.)
 - Expand regression coverage for COW handling, protected page cleanup, and opt-in/out process lifecycle.
 - Add a full production driver release build configuration and signed package validation for Windows driver distribution.
 - Add regression tests that explicitly validate page-table updates, COW fault recursion safety, and shared page demotion.
-- Replace the current stubbed COW callback registration path with a real memory manager fault hook in the Windows WDK driver.
+- Replace the (now honestly unregistered) COW callback registration path with a real fault-delivery mechanism once the interception route is chosen; see `docs/cow_interception.md`.
