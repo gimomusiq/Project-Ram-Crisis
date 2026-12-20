@@ -11,11 +11,7 @@ This document describes the planned kernel-mode page-fault interception path for
 
 ## Current implementation status
 
-- Shared page groups are tracked in `driver/deduper.cpp` with duplicate page signature promotion.
-- A runtime COW-protected page registry tracks physical pages that are currently shared.
-- Health diagnostics expose shared page group counts and COW-protected page counts.
-- A page-fault/COW interception stub is initialized in `driver/InitializeCowInterception()`.
-- A stub callback handle is tracked in `driver/deduper.cpp`, and the driver now reports callback registration as active.
+Shared page groups, the COW-protected page registry, and health diagnostics (shared group / COW-protected counts) are implemented in `driver/deduper.cpp`. The interception path itself is still a stub; details under "Current status" below, and the canonical limitation list is in the root `README.md`.
 
 ## Required kernel hooks
 
@@ -66,3 +62,18 @@ The next implementation step is to register a kernel memory manager callback tha
 
 This design should be validated in a test-signed Windows WDK environment.
 The actual callback registration API depends on the target Windows version and WDK support.
+
+## Implementation plan (next phase, not yet implemented)
+
+1. Confirm the interception mechanism available on the target Windows
+   version/WDK (there is no general documented page-fault callback for
+   arbitrary user pages; this likely needs a hypervisor-level or
+   memory-manager-internal approach, so validate feasibility first).
+2. In `CowFaultCallback()`: look up the faulting PFN in the COW registry,
+   allocate a private page, copy contents, remap the faulting PTE writable,
+   decrement the shared group refcount, demote single-owner groups.
+3. Guard recursion with a per-thread reentrancy flag; on allocation failure,
+   forward the fault unchanged.
+4. Add regression tests: write-after-merge isolation, refcount correctness
+   under concurrent faults, opt-out cleanup, low-memory failure path.
+5. Validate only in a test-signed VM; never on a production host.

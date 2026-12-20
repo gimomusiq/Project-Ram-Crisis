@@ -46,20 +46,23 @@ std::vector<ProcessState> ScanScheduler::snapshotProcesses() const {
 
 void ScanScheduler::workerLoop() {
     while (running) {
-        std::unique_lock<std::mutex> lock(mutex);
-        condition.wait_for(lock, std::chrono::milliseconds(500), [this] {
-            return scanRequested.load() || !running.load();
-        });
+        {
+            std::unique_lock<std::mutex> lock(mutex);
+            condition.wait_for(lock, std::chrono::milliseconds(500), [this] {
+                return scanRequested.load() || !running.load();
+            });
 
-        if (!running) {
-            break;
+            if (!running) {
+                break;
+            }
+
+            scanRequested = false;
+            if (processes.empty()) {
+                continue;
+            }
         }
-
-        scanRequested = false;
-        if (processes.empty()) {
-            continue;
-        }
-
+        // scanNextCandidate() locks `mutex` itself; calling it while still
+        // holding the lock above self-deadlocked the worker thread.
         scanNextCandidate();
     }
 }

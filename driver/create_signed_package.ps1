@@ -5,8 +5,23 @@ param(
     [string]$OutputFolder = "$(Split-Path -Path $MyInvocation.MyCommand.Definition -Parent)\package"
 )
 
-if (-not (Test-Path $CertificatePath)) {
-    Write-Error "Certificate file not found: $CertificatePath"
+if ([string]::IsNullOrWhiteSpace($CertificatePath)) {
+    Write-Error "CertificatePath is required: pass the path to the code-signing certificate file (.pfx)."
+    exit 1
+}
+if (-not (Test-Path -LiteralPath $CertificatePath -PathType Leaf)) {
+    Write-Error "Certificate file not found (expected an existing file): $CertificatePath"
+    exit 1
+}
+
+$timestampUri = $null
+if (-not [Uri]::TryCreate($TimestampUrl, [UriKind]::Absolute, [ref]$timestampUri) -or
+    $timestampUri.Scheme -notin @("http", "https")) {
+    Write-Error "TimestampUrl must be a valid http(s) URL: $TimestampUrl"
+    exit 1
+}
+if ([string]::IsNullOrWhiteSpace($OutputFolder)) {
+    Write-Error "OutputFolder must be a non-empty folder path."
     exit 1
 }
 
@@ -23,11 +38,15 @@ if (-not $CertificatePassword) {
     $CertificatePassword = Read-Host -AsSecureString "Enter certificate password"
 }
 
+# The password is passed through as a SecureString only; it is never
+# converted to plaintext or written to the log in this script.
 Write-Host "Signing driver using certificate: $CertificatePath"
 & "$scriptDir\sign_driver.ps1" -DriverPath $driverPath -CertificatePath $CertificatePath -CertificatePassword $CertificatePassword -TimestampUrl $TimestampUrl
-if ($LASTEXITCODE -ne 0) {
+$signExitCode = $LASTEXITCODE
+$CertificatePassword = $null
+if ($signExitCode -ne 0) {
     Write-Error "Driver signing failed"
-    exit $LASTEXITCODE
+    exit $signExitCode
 }
 
 Write-Host "Packaging signed driver into ZIP archive"

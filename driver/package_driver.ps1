@@ -6,7 +6,17 @@ $scriptDir = Split-Path -Path $MyInvocation.MyCommand.Definition -Parent
 $sysFile = Join-Path $scriptDir "ram_dedupe.sys"
 $infFile = Join-Path $scriptDir "ram_dedupe.inf"
 $readmeFile = Join-Path $scriptDir "README.md"
-$releaseDocsFile = Join-Path $scriptDir "README.md"
+if ([string]::IsNullOrWhiteSpace($OutputFolder)) {
+    Write-Error "OutputFolder must be a non-empty folder path."
+    exit 1
+}
+if ((Test-Path -LiteralPath $OutputFolder) -and -not (Test-Path -LiteralPath $OutputFolder -PathType Container)) {
+    Write-Error "OutputFolder exists but is not a folder: $OutputFolder"
+    exit 1
+}
+
+# Manifest lives inside the output folder and lists the packaged file
+# names (relative to that folder), matching the Copy-Item targets below.
 $packageManifest = Join-Path $OutputFolder "package_manifest.json"
 
 if (-not (Test-Path $sysFile)) {
